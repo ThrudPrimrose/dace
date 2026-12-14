@@ -1,14 +1,17 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """Various utility functions to create, traverse, and modify SDFGs."""
 
+import ast
 import collections
 import copy
+import re
 import time
 import warnings
 from collections.abc import Callable, Generator, Sequence
 from typing import Any, Optional
 
 import networkx as nx
+from ordered_set import OrderedSet
 
 import dace.sdfg.nodes
 from dace import config, dtypes
@@ -18,6 +21,7 @@ from dace import subsets as sbs
 from dace.cli.progress import optional_progressbar
 from dace.codegen import compiled_sdfg as csdfg
 from dace.codegen import compiler as sdfg_compiler
+from dace.frontend.python import astutils
 from dace.properties import CodeBlock
 from dace.sdfg import graph as gr
 from dace.sdfg import nodes as nd
@@ -2748,125 +2752,167 @@ def _get_used_symbols_impl(
         raise Exception(f"Unsupported scope type for get_constant_data: {type(scope)}")
 
 
-def _specialize_scalar_impl(root: "dace.SDFG", sdfg: "dace.SDFG", scalar_name: str, scalar_val: float | int | str):
-    # This function replaces a scalar with the name <scalar_name> with a constant
-    # A scalar can appear on:
-    # 1. Interstate Edge
-    # -> For 1: Replace occurence on the interstate edge with scalar_name
-    # 2. Dynamic Input to a Map
-    # -> For 2: Rm. dynamic in connector, remove the edge and the node if the degree is None
-    # 3. Access Node
-    # -> If access node is used then e.g. [scalar] -> [tasklet]
-    # -> then [tasklet(assign const value)] -> [access node] -> [tasklet]
+def _specialize_scalar_impl(
+    root: "dace.SDFG", sdfg: "dace.SDFG", scalar_name: str, scalar_val: float | int | str
+) -> None:
+    # Replaces every read of the scalar <scalar_name> with the constant <scalar_val>:
+    # 1. A tasklet input becomes a literal of the scalar's type in the tasklet code
+    # 2. A copy out of the scalar or a library node input is fed by a tasklet writing the value
+    # 3. Map ranges (also through a dynamic connector), memlets, control flow and interstate edges get the value
+    # 4. A nested SDFG is specialized through each connector the scalar feeds
+    dtype = sdfg.arrays[scalar_name].dtype if scalar_name in sdfg.arrays else None
+    for cfg in sdfg.all_control_flow_regions():
+        if isinstance(cfg, LoopRegion) and cfg.loop_variable == scalar_name:
+            raise ValueError(f"Cannot specialize scalar {scalar_name}: it is the iterator of loop {cfg.label}")
+    for state in sdfg.states():
+        for node in state.nodes():
+            if isinstance(node, nd.MapEntry) and scalar_name in node.map.params:
+                raise ValueError(f"Cannot specialize scalar {scalar_name}: it is a parameter of map {node.label}")
+            if isinstance(node, nd.AccessNode) and node.data == scalar_name:
+                if any(not e.data.is_empty() for e in state.in_edges(node)):
+                    raise ValueError(f"Cannot specialize scalar {scalar_name}: it is written in state {state.label}")
 
-    def repl_code_block_or_str(input: CodeBlock | str, src: str, dst: str):
-        if isinstance(input, CodeBlock):
-            return CodeBlock(input.as_string.replace(src, dst))
-        else:
-            return input.replace(src, dst)
+    if isinstance(scalar_val, str) or dtype is None:
+        literal = str(scalar_val)
+    else:
+        # At the scalar's type: 5 for a double is 5.0, 0.1 for a float is the float nearest to 0.1
+        literal = repr(dtype.type(scalar_val).item())
 
-    # If we are the root SDFG then we need can't remove non-transient scalar (but will just not use it)
-    # For nestedSDFGs we will remove
+    def tasklet_literal(language: dtypes.Language) -> str:
+        if dtype is None:
+            return literal
+        if language not in (dtypes.Language.Python, dtypes.Language.CPP):
+            raise NotImplementedError(f"Cannot specialize scalar {scalar_name} in a {language.name} tasklet")
+        if isinstance(scalar_val, str) or dtype not in (dtypes.float64, dtypes.int64, dtypes.bool):
+            if language == dtypes.Language.Python:
+                return f"dace.{dtype.to_string()}({literal})"
+            return f"static_cast<{dtype.ctype}>({literal})"
+        return literal.lower() if language == dtypes.Language.CPP and dtype == dtypes.bool else literal
+
+    def rewrite_code(code: CodeBlock | None, name: str, value: str) -> CodeBlock | None:
+        if code is None:  # A while loop has no init or update statement
+            return None
+        if code.language == dtypes.Language.Python:
+            replacer = astutils.ASTFindReplace({name: value})
+            body = [ast.fix_missing_locations(replacer.visit(stmt)) for stmt in copy.deepcopy(code.code)]
+            return CodeBlock(body, code.language)
+        # Whole identifiers only, and a compound value keeps its parentheses: `y-x` must not become `y--1.5`
+        value = value if re.fullmatch(r"[\w.]+", value) else f"({value})"
+        return CodeBlock(re.sub(rf"(?<![\w.]){re.escape(name)}(?!\w)", value, code.as_string), code.language)
+
+    def carries_scalar(edge: MultiConnectorEdge) -> bool:
+        # A copy's memlet may name either endpoint
+        ends = (edge.src, edge.dst)
+        return edge.data.data == scalar_name or any(
+            isinstance(n, nd.AccessNode) and n.data == scalar_name for n in ends
+        )
+
+    def removable(node: nd.Node) -> bool:
+        return not isinstance(node, nd.CodeNode) or not node.has_side_effects(sdfg)
+
+    def value_tasklet(state: SDFGState) -> nd.Tasklet:
+        return state.add_tasklet(
+            f"{scalar_name}_value", {}, {"__out"}, f"__out = {tasklet_literal(dtypes.Language.Python)}"
+        )
+
+    nsdfgs = [
+        (node, state, state.in_edges(node))
+        for state in sdfg.states()
+        for node in state.nodes()
+        if isinstance(node, nd.NestedSDFG)
+    ]
+
+    # The root SDFG keeps a non-transient scalar in its signature, a nested SDFG drops it
     if root != sdfg:
         if scalar_name in sdfg.arrays:
             sdfg.remove_data(scalar_name, validate=False)
-
         if scalar_name in sdfg.symbols:
             sdfg.remove_symbol(scalar_name)
 
-    nsdfgs = set()
-    c = 0
     for state in sdfg.states():
-        # Check dynamic inputs
         for e in state.edges():
-            if e not in state.edges():
+            if e not in state.edges() or not carries_scalar(e):
                 continue
-            if e.data is None or e.data.data != scalar_name:
-                continue
+            src, dst = e.src, e.dst
+            # What a map entry keeps an edge to once the scalar's path through it is gone
+            scope_target = dst
+            if isinstance(dst, nd.Tasklet) and e.dst_conn is not None:
+                dst.code = rewrite_code(dst.code, e.dst_conn, tasklet_literal(dst.code.language))
+                dst.remove_in_connector(e.dst_conn)
+            elif isinstance(dst, nd.AccessNode) and dst.data != scalar_name and not e.data.is_empty():
+                scope_target = value_tasklet(state)
+                subset = e.data.get_dst_subset(e, state) or sbs.Range.from_array(sdfg.arrays[dst.data])
+                memlet = mm.Memlet(data=dst.data, subset=copy.deepcopy(subset), wcr=e.data.wcr)
+                state.add_edge(scope_target, "__out", dst, e.dst_conn, memlet)
+            elif isinstance(dst, nd.LibraryNode) and e.dst_conn is not None:
+                # The expansion reads the connector, so it keeps it
+                scope_target = value_tasklet(state)
+                name, desc = sdfg.add_scalar(f"{scalar_name}_value", dtype, transient=True, find_new_name=True)
+                access = state.add_access(name)
+                state.add_edge(scope_target, "__out", access, None, mm.Memlet.from_array(name, desc))
+                state.add_edge(access, None, dst, e.dst_conn, mm.Memlet.from_array(name, desc))
+            elif e.dst_conn is not None:
+                if isinstance(dst, nd.MapEntry) and not e.dst_conn.startswith("IN_"):
+                    # A dynamic map input is used by its connector name in the range and the scope
+                    state.scope_subgraph(dst).replace_dict({e.dst_conn: literal})
+                dst.remove_in_connector(e.dst_conn)
 
-            # Now we know we have an edge where memlet.data is the scalar
+            state.remove_edge(e)
+            if e.src_conn is not None:
+                src.remove_out_connector(e.src_conn)
 
-            src = e.src
-            dst = e.dst
-
-            assert e.data.data == scalar_name
-
-            if isinstance(e.dst, nd.Tasklet):
-                assign_tasklet = state.add_tasklet(
-                    f"assign_{scalar_name}", inputs={}, outputs={"_out"}, code=f"_out = {scalar_val}"
-                )
-                tmp_name = f"__tmp_{scalar_name}_{c}"
-                c += 1
-                copydesc = copy.deepcopy(sdfg.arrays[scalar_name])
-                copydesc.transient = True
-                copydesc.storage = dace.StorageType.Register
-                sdfg.add_datadesc(tmp_name, copydesc)
-                scl_an = state.add_access(tmp_name)
-                state.remove_edge(e)
-                state.add_edge(assign_tasklet, "_out", scl_an, None, dace.memlet.Memlet.from_array(tmp_name, copydesc))
-                state.add_edge(scl_an, None, dst, e.dst_conn, dace.memlet.Memlet.from_array(tmp_name, copydesc))
-                if e.src_conn is not None:
-                    src.remove_out_connector(e.src_conn)
-            else:
-                state.remove_edge(e)
-                if e.src_conn is not None:
-                    src.remove_out_connector(e.src_conn)
-                if e.dst_conn is not None:
-                    dst.remove_in_connector(e.dst_conn)
-
-            if state.out_degree(src) == 0:
-                if isinstance(src, nd.MapEntry):
-                    # Add a dep edge, to not invalidate the map
-                    state.add_edge(src, None, dst, None, dace.memlet.Memlet())
-                elif state.degree(src) == 0:
-                    state.remove_node(src)
+            if isinstance(src, nd.MapEntry) and (state.out_degree(src) == 0 or state.in_degree(scope_target) == 0):
+                state.add_edge(src, None, scope_target, None, mm.Memlet())
+            elif state.degree(src) == 0 and removable(src):
+                state.remove_node(src)
             if state.in_degree(dst) == 0:
                 if isinstance(dst, nd.MapExit):
-                    state.add_edge(src, None, dst, None, dace.memlet.Memlet())
-                elif state.degree(dst) == 0:
+                    state.add_edge(src, None, dst, None, mm.Memlet())
+                elif state.degree(dst) == 0 and removable(dst):
                     state.remove_node(dst)
 
-        for node in state.nodes():
-            if isinstance(node, nd.MapEntry):
-                new_range_list = []
+        for node in state.data_nodes():
+            if node.data == scalar_name and state.degree(node) == 0:
+                state.remove_node(node)
+        # Uses as a free name: map ranges, memlet subsets, tasklet code, nested symbol mappings
+        state.replace_dict({scalar_name: literal})
 
-                for b, e, s in node.map.range:
-                    _b = b.subs(scalar_name, scalar_val)
-                    _e = e.subs(scalar_name, scalar_val)
-                    _s = s.subs(scalar_name, scalar_val)
-                    new_range_list.append((_b, _e, _s))
-                node.map.range = dace.subsets.Range(new_range_list)
-            elif isinstance(node, nd.NestedSDFG):
-                nsdfgs.add(node.sdfg)
-
-    # Replace on for CFGs as
     for cfg in sdfg.all_control_flow_regions():
         if isinstance(cfg, LoopRegion):
-            cfg.loop_condition = repl_code_block_or_str(cfg.loop_condition, scalar_name, str(scalar_val))
-            cfg.init_statement = repl_code_block_or_str(cfg.init_statement, scalar_name, str(scalar_val))
-            cfg.update_statement = repl_code_block_or_str(cfg.update_statement, scalar_name, str(scalar_val))
-            assert cfg.loop_variable != scalar_name, (
-                f"Loop variable {cfg.loop_variable} cannot be the same as the scalar {scalar_name}"
-            )
-        if isinstance(cfg, ConditionalBlock):
-            for i, (n_cond, n_body) in enumerate(cfg.branches):
-                if n_cond is not None:
-                    cfg.branches[0] = (repl_code_block_or_str(n_cond, scalar_name, str(scalar_val)), n_body)
+            cfg.loop_condition = rewrite_code(cfg.loop_condition, scalar_name, literal)
+            cfg.init_statement = rewrite_code(cfg.init_statement, scalar_name, literal)
+            cfg.update_statement = rewrite_code(cfg.update_statement, scalar_name, literal)
+        elif isinstance(cfg, ConditionalBlock):
+            cfg.branches[:] = [
+                (None if condition is None else rewrite_code(condition, scalar_name, literal), body)
+                for condition, body in cfg.branches
+            ]
 
-    for edge in sdfg.all_interstate_edges(recursive=True):
-        edge.data.replace_dict({f"{scalar_name}": f"{scalar_val}"})
+    # Not recursive: a nested SDFG binds names of its own and is reached through its connectors below
+    for edge in sdfg.all_interstate_edges():
+        edge.data.replace_dict({scalar_name: literal}, replace_keys=False)
 
     if root != sdfg:
-        if scalar_name in sdfg.parent_nsdfg_node.symbol_mapping:
-            del sdfg.parent_nsdfg_node.symbol_mapping[scalar_name]
+        sdfg.parent_nsdfg_node.symbol_mapping.pop(scalar_name, None)
 
-    for nsdfg in nsdfgs:
-        _specialize_scalar_impl(root, nsdfg, scalar_name, scalar_val)
+    for node, state, in_edges in nsdfgs:
+        if node not in state.nodes():
+            continue
+        for connector in OrderedSet(e.dst_conn for e in in_edges if e.data.data == scalar_name):
+            _specialize_scalar_impl(root, node.sdfg, connector, scalar_val)
 
 
-def specialize_scalar(sdfg: "dace.SDFG", scalar_name: str, scalar_val: float | int | str):
-    assert isinstance(scalar_name, str)
-    assert isinstance(scalar_val, (float, int, str))
+def specialize_scalar(sdfg: "dace.SDFG", scalar_name: str, scalar_val: float | int | str) -> None:
+    """Replace every read of a scalar data container with a constant, recursively through nested SDFGs.
+
+    :param sdfg: The SDFG to specialize.
+    :param scalar_name: The scalar to replace. It must not be written, nor be a loop or map iterator.
+    :param scalar_val: The constant. A number takes the scalar's type, a string is an expression inserted as is.
+    """
+    if not isinstance(scalar_name, str):
+        raise ValueError(f"Expected the scalar name to be a str, got {type(scalar_name)}")
+    if not isinstance(scalar_val, (float, int, str)):
+        raise ValueError(f"Expected the scalar value to be a float, int or str, got {type(scalar_val)}")
     _specialize_scalar_impl(sdfg, sdfg, scalar_name, scalar_val)
 
 
