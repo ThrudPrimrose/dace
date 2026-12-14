@@ -7,7 +7,7 @@ import copy
 import re
 import time
 import warnings
-from collections.abc import Callable, Generator, Sequence
+from collections.abc import Callable, Generator, Mapping, Sequence
 from typing import Any, Optional
 
 import networkx as nx
@@ -2914,6 +2914,65 @@ def specialize_scalar(sdfg: "dace.SDFG", scalar_name: str, scalar_val: float | i
     if not isinstance(scalar_val, (float, int, str)):
         raise ValueError(f"Expected the scalar value to be a float, int or str, got {type(scalar_val)}")
     _specialize_scalar_impl(sdfg, sdfg, scalar_name, scalar_val)
+
+
+def specialize_scalars(sdfg: "dace.SDFG", values: Mapping[str, float | int | str]) -> None:
+    """Call :func:`specialize_scalar` for each entry of ``values``, none of which may name another key."""
+    if any(isinstance(value, str) and dace.symbolic.symbols_in_code(value, values.keys()) for value in values.values()):
+        raise ValueError(f"Specialized values must not name the specialized scalars: {dict(values)}")
+    for name, value in values.items():
+        specialize_scalar(sdfg, name, value)
+
+
+def specialize_symbol(sdfg: "dace.SDFG", symbol_name: str, value: float | int | str) -> None:
+    """Single-symbol form of :func:`specialize_symbols`."""
+    specialize_symbols(sdfg, {symbol_name: value})
+
+
+def specialize_symbols(sdfg: "dace.SDFG", values: Mapping[str, float | int | str]) -> None:
+    """Replace free symbols with constants and remove them, also in nested SDFGs whose mapping becomes constant.
+
+    :param sdfg: The SDFG to specialize.
+    :param values: Map of symbol name to constant. A value must not name a key. A key must not be a data container,
+                   a loop or map iterator, or assigned on an interstate edge.
+    """
+
+    def bake(graph: "dace.SDFG", constants: dict[str, str]) -> None:
+        for name in constants:
+            if name in graph.arrays:
+                raise ValueError(f"Cannot specialize symbol {name}: it is a data container, use specialize_scalar")
+        for cfg in graph.all_control_flow_regions():
+            if isinstance(cfg, LoopRegion) and cfg.loop_variable in constants:
+                raise ValueError(
+                    f"Cannot specialize symbol {cfg.loop_variable}: it is the iterator of loop {cfg.label}"
+                )
+        for edge in graph.all_interstate_edges():
+            if assigned := sorted(edge.data.assignments.keys() & constants.keys()):
+                raise ValueError(f"Cannot specialize symbols {assigned}: assigned on interstate edge {edge.data}")
+        nested = []
+        for state in graph.states():
+            for node in state.nodes():
+                if isinstance(node, nd.MapEntry):
+                    if params := sorted(constants.keys() & node.map.params):
+                        raise ValueError(f"Cannot specialize symbols {params}: parameters of map {node.label}")
+                elif isinstance(node, nd.NestedSDFG):
+                    nested.append((node, {name: str(value) for name, value in node.symbol_mapping.items()}))
+
+        graph.replace_dict(constants)
+
+        for node, before in nested:
+            inner = {}
+            for name, value in node.symbol_mapping.items():
+                if str(value) != before[name] and not dace.symbolic.pystr_to_symbolic(str(value)).free_symbols:
+                    inner[name] = str(value)
+            for name in inner:
+                del node.symbol_mapping[name]
+            if inner:
+                bake(node.sdfg, inner)
+
+    if any(isinstance(value, str) and dace.symbolic.symbols_in_code(value, values.keys()) for value in values.values()):
+        raise ValueError(f"Specialized values must not name the specialized symbols: {dict(values)}")
+    bake(sdfg, {name: str(value) for name, value in values.items()})
 
 
 def in_edge_with_name(node: nd.Node, state: SDFGState, name: str) -> MultiConnectorEdge:
