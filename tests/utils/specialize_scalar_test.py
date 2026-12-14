@@ -174,7 +174,7 @@ def test_interstate_read():
 
     sdfg.validate()
 
-    with pytest.raises(ValueError, match="written"):
+    with pytest.raises(ValueError, match="written in state .* eliminate it first"):
         sdutil.specialize_scalar(sdfg=sdfg, scalar_name="nlev", scalar_val="90")
 
 

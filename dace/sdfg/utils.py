@@ -2770,7 +2770,11 @@ def _specialize_scalar_impl(
                 raise ValueError(f"Cannot specialize scalar {scalar_name}: it is a parameter of map {node.label}")
             if isinstance(node, nd.AccessNode) and node.data == scalar_name:
                 if any(not e.data.is_empty() for e in state.in_edges(node)):
-                    raise ValueError(f"Cannot specialize scalar {scalar_name}: it is written in state {state.label}")
+                    raise ValueError(
+                        f"Cannot specialize scalar {scalar_name}: it is written in state {state.label}. A constant "
+                        "scalar has no writes; if this write is dead, eliminate it first (for example with "
+                        "DeadDataflowElimination) and specialize afterwards"
+                    )
 
     if isinstance(scalar_val, str) or dtype is None:
         literal = str(scalar_val)
