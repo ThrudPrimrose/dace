@@ -1,1 +1,2 @@
-__version__ = "2.0.0b2"
+__version__ = "1.1.12"
+__commit__ = "87236f990b84d32b2b37c7cc4c981c7e2714f87d"
